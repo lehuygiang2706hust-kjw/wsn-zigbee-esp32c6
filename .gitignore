@@ -1,0 +1,10 @@
+﻿build/
+managed_components/
+dependencies.lock
+sdkconfig.old
+*.bin
+*.elf
+*.map
+.vscode/
+__pycache__/
+*.pyc

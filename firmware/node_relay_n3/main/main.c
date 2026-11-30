@@ -152,6 +152,7 @@ static void send_telemetry_task(void *pvParameters)
                 .src_endpoint = WSN_ENDPOINT_ID,
             },
             .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+            .profile_id = ESP_ZB_AF_HA_PROFILE_ID,
             .cluster_id = WSN_CUSTOM_CLUSTER_ID,
             .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
             .custom_cmd_id = 0x00,

@@ -63,6 +63,10 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
 
 static esp_err_t zb_custom_cluster_cmd_handler(const esp_zb_zcl_custom_cluster_command_message_t *message)
 {
+     ESP_LOGI(TAG, "RX custom cmd: cluster=0x%04X size=%d status=%d",
+             message ? message->info.cluster : 0,
+             message ? message->data.size : -1,
+             message ? message->info.status : -1);
     if (!message || message->info.status != ESP_ZB_ZCL_STATUS_SUCCESS) {
         return ESP_FAIL;
     }
@@ -95,6 +99,7 @@ static esp_err_t zb_custom_cluster_cmd_handler(const esp_zb_zcl_custom_cluster_c
 
 static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const void *message)
 {
+     ESP_LOGI(TAG, "ZB callback_id=0x%04x", (unsigned)callback_id);
     if (callback_id == ESP_ZB_CORE_CMD_CUSTOM_CLUSTER_REQ_CB_ID) {
         return zb_custom_cluster_cmd_handler((const esp_zb_zcl_custom_cluster_command_message_t *)message);
     }

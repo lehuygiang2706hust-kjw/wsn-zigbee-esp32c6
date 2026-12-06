@@ -1,167 +1,188 @@
-# WSN nhiệt độ Zigbee dạng cây
+# WSN Zigbee ESP32-C6 – Mạng cảm biến nhiệt độ
 
-Dự án học phần EE4552: xây dựng và đánh giá mạng cảm biến không dây đa chặng để giám sát nhiệt độ tại các khu vực trong tòa nhà. Mạng mục tiêu gồm bốn node cảm biến và một Gateway, dùng Zigbee trên ESP32-C6.
+Mạng cảm biến không dây dùng **Zigbee (2.4 GHz, kênh 25)** trên **ESP32-C6**, giám sát nhiệt độ ở nhiều phòng trong phòng thí nghiệm. Các nút cảm biến gửi gói tin 12 byte về **Gateway**, Gateway in ra UART dưới dạng JSON, và một **dashboard Python (Flask + SQLite)** đọc dữ liệu đó để hiển thị và lưu log.
 
-README này mô tả cấu trúc và trạng thái của source hiện có, đồng thời ghi lại các yêu cầu và phép thử trong báo cáo. “Có source” không đồng nghĩa với “đã kiểm thử đạt”.
+> Trạng thái: đang phát triển. Xem mục [Trạng thái và việc còn lại](#trạng-thái-và-việc-còn-lại).
 
-## 1. Mô hình hệ thống
+## 1. Kiến trúc mạng
 
-```text
-N1 ─┐
-    ├──> N3 (Router + relay) ───> Gateway (Coordinator) ───> PC/Dashboard
-N2 ─┘
-N4 ────────────────────────────> Gateway
+```mermaid
+graph TD
+    GW["Gateway (Coordinator)<br/>UART JSON -> Dashboard"]
+    N3["N3 – Router/Relay<br/>Phòng thí nghiệm chính"]
+    N4["N4 – End Device<br/>Phòng thiết bị"]
+    N1["N1 – End Device<br/>Tủ mát kho hóa chất"]
+    N2["N2 – End Device<br/>Kho hóa chất"]
+    N3 -->|1 hop| GW
+    N4 -->|1 hop| GW
+    N1 -->|2 hop qua N3| N3
+    N2 -->|2 hop qua N3| N3
 ```
 
-| Node | Vị trí/vai trò theo báo cáo | Tuyến dự kiến | Trạng thái source trong folder |
-|---|---|---|---|
-| N1 | Kho hóa chất, khu lạnh; End Device | N1 → N3 → Gateway | Có firmware; gửi tới short address N3 cấu hình trong `main.c` |
-| N2 | Kho hóa chất, khu nhiệt độ phòng; End Device | N2 → N3 → Gateway | Chưa có project/firmware |
-| N3 | Phòng thí nghiệm chính; Router, cảm biến và relay | N3 → Gateway; nhận N1/N2 | Có firmware Router và logic nhận/chuyển tiếp packet N1/N2 |
-| N4 | Phòng thiết bị; End Device | N4 → Gateway | Chưa có project/firmware |
-| Gateway | Phòng quản lý; Coordinator, kết nối PC qua UART | Gốc mạng | Có firmware nhận packet, xuất JSON và theo dõi timeout N1/N3 |
+| Nút | `node_id` | Vai trò Zigbee | Vị trí | Số hop tới Gateway |
+|-----|-----------|----------------|--------|--------------------|
+| Gateway | – | Coordinator | – | – |
+| N1 | 1 | End Device | Tủ mát kho hóa chất | 2 (qua N3) |
+| N2 | 2 | End Device | Kho hóa chất | 2 (qua N3) |
+| N3 | 3 | Router (relay) | Phòng thí nghiệm chính | 1 |
+| N4 | 4 | End Device | Phòng thiết bị | 1 |
 
-Đây là topology tree hai tầng. Star chỉ dùng làm cấu hình đối chứng nếu còn thời gian; không thay topology tree trong bài kiểm tra chính. Tree hiện không có yêu cầu tự tìm đường vòng khi relay hỏng.
+Zigbee tự chọn nút cha theo cường độ tín hiệu, nên số hop phụ thuộc **cách đặt vị trí** các bo. Muốn N1 và N2 đi qua N3, đặt chúng xa Gateway và gần N3.
 
-## 2. Cấu trúc thư mục
+## 2. Thông số giao thức
 
-```text
+| Thông số | Giá trị |
+|----------|---------|
+| Kênh Zigbee | 25 |
+| Custom cluster | `0xFC01` |
+| Endpoint | 1 |
+| Địa chỉ ngắn của Gateway | `0x0000` |
+| Kích thước gói ứng dụng | 12 byte (`wsn_pkt_t`, không padding) |
+
+Định nghĩa nằm ở `firmware/common/wsn_protocol.h`:
+
+| Byte | Trường | Kiểu | Ý nghĩa |
+|------|--------|------|---------|
+| 0 | `node_id` | `uint8_t` | 1..4 (N1..N4) |
+| 1–2 | `seq` | `uint16_t` | Số thứ tự gói, tăng mỗi lần gửi |
+| 3–6 | `ts` | `uint32_t` | Uptime của nút (ms) |
+| 7–8 | `temp_c_x100` | `int16_t` | Nhiệt độ × 100 (độ phân giải 0,01 °C) |
+| 9–10 | `vbat_mv` | `uint16_t` | Điện áp pin (mV) |
+| 11 | `flags` | `uint8_t` | bit 0: lỗi cảm biến, bit 1: pin yếu |
+
+`flags` bit 0 bằng 1 nghĩa là nhiệt độ trong gói **không đáng tin**. Dashboard cần bỏ qua hoặc đánh dấu những gói này.
+
+## 3. Cấu trúc thư mục
+
+```
 .
-├── CMakeLists.txt                         # CMake mẫu ở root; không phải project firmware tổng
-├── README.md
-└── firmware
-    ├── common
-    │   └── wsn_protocol.h                 # Tham số Zigbee và packet chung 12 byte
-    ├── components
-    │   └── wsn_end_device                  # Component End Device dùng chung; hiện chưa được N1 nối vào build
-    ├── gateway_coordinator                 # Project Gateway độc lập
-    ├── node_n1                             # Project N1 độc lập
-    └── node_relay_n3                       # Project N3 độc lập
+├── firmware/
+│   ├── common/                 # wsn_protocol.h dùng chung
+│   ├── components/
+│   │   └── wsn_end_device/     # code dùng chung của các End Device
+│   ├── gateway_coordinator/    # Gateway: Coordinator + xuất JSON qua UART
+│   ├── node_relay_n3/          # N3: Router, relay gói của N1/N2
+│   └── node_n1/                # N1: End Device
+├── software/
+│   └── dashboard_c9/           # server.py (Flask + SQLite), log_gateway.py
+└── hardware_and_logs/          # sơ đồ, log CSV các bài test
 ```
 
-Mỗi thư mục Gateway/N1/N3 là một ESP-IDF project riêng, có `CMakeLists.txt`, `sdkconfig` và thư mục `build` riêng. Chạy `idf.py` từ thư mục project tương ứng; không build từ root repository.
+Mỗi project trong `firmware/` có `sdkconfig` riêng. Thư mục `build/` và `managed_components/` do ESP-IDF sinh ra, không commit.
 
-## 3. Protocol và luồng dữ liệu hiện tại
+## 4. Yêu cầu
 
-Thông số chung trong `firmware/common/wsn_protocol.h`:
+- **Phần cứng:** bo ESP32-C6 (một bo cho mỗi nút và một cho Gateway), cảm biến nhiệt độ DHT11 (kế hoạch chuyển sang DS18B20), cáp USB-C có truyền dữ liệu.
+- **ESP-IDF v5.4.5** (cài bằng extension Espressif IDF trong VS Code hoặc EIM).
+- **Python 3** cho dashboard.
 
-- Zigbee channel: 25; custom cluster: `0xFC01`; endpoint: 1.
-- Coordinator short address: `0x0000`.
-- Packet `wsn_pkt_t` dài 12 byte, gồm `node_id`, `seq`, `ts`, nhiệt độ ×100, điện áp pin và `flags`.
-- Node ID: N1=1, N2=2, N3=3, N4=4.
-- `seq` bắt đầu từ 0 là hợp lệ và tăng theo từng packet. Nó là số thứ tự, không phải nhiệt độ.
-- `flags` có bit báo lỗi cảm biến, pin yếu, cảnh báo nhiệt độ và mã lỗi cảm biến. Khi có `WSN_FLAG_SENSOR_ERR`, trường nhiệt độ bằng 0 trong packet không phải số đo thật.
+## 5. Build và nạp firmware
 
-N1 hiện gửi packet unicast tới short address N3. N3 nhận packet có ID N1/N2, loại packet lặp theo `(node_id, seq)`, rồi gửi nguyên packet tới Gateway `0x0000`. N3 cũng gửi telemetry của chính nó. N4 sau này sẽ gửi trực tiếp tới Gateway.
-
-Gateway xuất từng dòng JSON qua UART, chưa tự ghi CSV/SQLite và chưa có Web Dashboard trong repository. Packet lỗi cảm biến được xuất với `temp: null`, `sensor_ok: false` và mã/tên lỗi; packet hợp lệ có `temp` dạng số và `sensor_ok: true`. Với packet N1 đi qua N3, `src_addr` mà Gateway nhìn thấy là địa chỉ hop gửi trực tiếp tới Gateway (thường là N3), không phải địa chỉ gốc N1.
-
-Source Gateway hiện theo dõi trạng thái ứng dụng của N1 và N3: startup grace 60 giây, timeout 15 giây. Trạng thái `offline` nghĩa là quá thời hạn không nhận telemetry; nó không tự chứng minh node đã rời mạng Zigbee. Cần build/flash và đo lại ngưỡng trên thiết bị. Báo cáo đặt mục tiêu phát hiện lỗi relay dưới 10 giây, vì vậy timeout 15 giây hiện chưa đạt mục tiêu này.
-
-## 4. Môi trường build
-
-Môi trường ghi nhận trong log của dự án:
-
-- ESP-IDF v5.4.2 (log hiển thị `v5.4.2-dirty`).
-- Target: ESP32-C6.
-- Gateway: COM5; N1: COM7; N3: COM8 theo cấu hình thiết bị hiện tại. Kiểm tra lại Device Manager nếu cổng thay đổi.
-
-Mở PowerShell đã chạy ESP-IDF `export.ps1`. Nếu terminal báo `IDF_TARGET` là `esp32` trong khi project dùng ESP32-C6, đặt target cho terminal hiện tại:
+Mở terminal ESP-IDF (dòng lệnh có `(venv)`), sau đó với từng project:
 
 ```powershell
 $env:IDF_TARGET = "esp32c6"
+$env:PYTHONUTF8 = "1"
+cd firmware\<project>        # gateway_coordinator, node_relay_n3 hoặc node_n1
+idf.py build
+idf.py -p COMxx -b 115200 flash monitor
 ```
 
-Các project đã có `sdkconfig` target C6 và partition table tùy chỉnh. Không xóa `sdkconfig` hoặc thay `partitions.csv` tùy tiện: bảng có các partition `zb_storage` và `zb_fct` cho Zigbee.
+Lưu ý:
 
-## 5. Build, flash và mở monitor
+- Thay `COMxx` bằng cổng COM của bo. Số cổng **do Windows cấp và có thể đổi** mỗi lần cắm. Cắm từng bo khi nạp và dán nhãn lên bo để khỏi nhầm.
+- Mỗi bo có hai cổng USB-C. Dùng cổng nối chip CH343 (UART).
+- Thoát Monitor bằng `Ctrl + ]`. Một cổng COM chỉ một chương trình dùng được tại một thời điểm.
+- Nạp Gateway và các nút từ **cùng một phiên bản code** để định dạng gói tin khớp nhau.
 
-Mở **ba terminal ESP-IDF riêng** vì lệnh `monitor` chiếm terminal. Khởi động Gateway trước, rồi N3, sau đó N1. Giữ các node đang chạy trong lúc kiểm tra tuyến.
+### Thứ tự bật mạng
 
-### Gateway — COM5
+1. Bật Gateway và đợi dòng báo tạo mạng thành công (PAN ID, kênh 25).
+2. Bật N3.
+3. Bật N1/N2 trong khoảng 3 phút sau khi N3 vào mạng, vì N3 chỉ mở cho thiết bị mới tham gia trong 180 giây. Nếu nút báo chưa thấy mạng, reset N3 rồi reset nút đó.
+
+## 6. Dashboard
+
+Dashboard nằm ở `software/dashboard_c9`.
+
+### Cài đặt
 
 ```powershell
-cd firmware\gateway_coordinator
-idf.py -p COM5 build flash monitor
+cd software\dashboard_c9
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install flask pyserial
 ```
 
-### N3 — COM8
+Nếu PowerShell chặn script, chạy `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` hoặc gọi trực tiếp `.\.venv\Scripts\python.exe`.
+
+### Chạy
+
+Đóng mọi Monitor đang giữ cổng COM của Gateway, rồi:
 
 ```powershell
-cd firmware\node_relay_n3
-idf.py -p COM8 build flash monitor
+python server.py --port COMxx
 ```
 
-### N1 — COM7
+Mở trình duyệt vào **http://127.0.0.1:5000**. Bảng hiển thị từng nút với nhiệt độ, `seq`, pin, trạng thái cảm biến và **ONLINE/OFFLINE** (nút im lặng quá 30 giây thì báo OFFLINE).
+
+Dữ liệu được lưu vào `wsn.db` (SQLite) và `hardware_and_logs/log_server.csv`.
+
+### Xem từ máy khác trong cùng mạng
+
+Mặc định server chỉ nghe ở `127.0.0.1`. Đổi `host="127.0.0.1"` thành `host="0.0.0.0"` ở dòng cuối `server.py`, cho phép Python qua tường lửa Windows (mạng Private), rồi vào `http://<IP máy chạy server>:5000`. Trang chưa có mật khẩu, chỉ nên dùng trong mạng tin cậy.
+
+### API
+
+| Đường dẫn | Mô tả |
+|-----------|-------|
+| `GET /api/latest` | Bản ghi mới nhất của từng nút kèm trạng thái online |
+| `GET /api/history?node=3&limit=100` | Lịch sử một nút |
+
+### Chỉ ghi log CSV
+
+`log_gateway.py` ghi các gói nhận được ra CSV mà không chạy web, tiện cho các bài đo:
 
 ```powershell
-cd firmware\node_n1
-idf.py -p COM7 build flash monitor
+python log_gateway.py --port COMxx --out ..\..\hardware_and_logs\log_T2_1hop.csv
 ```
 
-Thoát monitor bằng `Ctrl+]`. Nếu firmware đã được nạp và chỉ cần xem log, vào project tương ứng rồi chạy `idf.py -p COMx monitor`.
+## 7. Định dạng JSON của Gateway
 
-N1 hiện cấu hình `N3_SHORT_ADDR` trong `firmware/node_n1/main/main.c` (địa chỉ gần nhất trong log là `0x48EF`). Nếu N3 gia nhập lại mạng và short address thay đổi, cập nhật địa chỉ N1 rồi build/flash lại N1. Địa chỉ này là Zigbee short address, không phải COM port.
-
-## 6. Log cần quan sát khi kiểm tra tuyến
-
-Với N1 → N3 → Gateway, đối chiếu theo thứ tự:
-
-1. N1 báo đưa packet vào hàng đợi gửi tới N3.
-2. N3 có log `RX N1`, sau đó `FORWARD GW`.
-3. Gateway có JSON telemetry với `node_id: 1`.
-
-TSN trong log N1/N3 không xác nhận Gateway đã nhận packet. Dùng log RX tại N3 và JSON tại Gateway làm bằng chứng đầu-cuối.
-
-Ví dụ trạng thái node để chương trình PC/Dashboard xử lý:
+Gateway in mỗi gói nhận được thành một dòng JSON trên UART (115200 baud). Ví dụ (giá trị minh họa):
 
 ```json
-{"type":"node_status","node_id":1,"status":"offline","reason":"data_timeout","last_seen_age_ms":15000}
-{"type":"node_status","node_id":1,"status":"online","reason":"packet_received","last_seen_age_ms":0}
+{"type":"telemetry","node_id":3,"seq":26,"ts":224270,"temp":29.3,"sensor_ok":true,"vbat":3300,"flags":0,"src_addr":"0x48EF","dup":0}
 ```
 
-Ví dụ packet lỗi cảm biến:
+Khi cảm biến lỗi, `temp` là `null`, `sensor_ok` là `false` và có thêm `sensor_error_code`, `sensor_error`. Các dòng log khác của ESP-IDF cũng nằm trên cùng cổng, nên bộ đọc chỉ lấy những dòng chứa JSON.
 
-```json
-{"type":"telemetry","node_id":1,"seq":7,"temp":null,"sensor_ok":false,"sensor_error_code":1,"sensor_error":"NO_RESPONSE"}
-```
+## 8. Kiểm thử
 
-Không bỏ packet đầu tiên chỉ vì `seq` bằng 0. Với nhiệt độ, ghi `null`/ô trống khi `sensor_ok` là `false`; chỉ ghi `0°C` khi đó thực sự là số đo hợp lệ.
+| Mã | Nội dung | Ghi chú |
+|----|----------|---------|
+| T2 | Truyền 1-hop: Gateway nhận gói của N3 (và N4), kênh 25, chu kỳ 5 s, từ 100 gói trở lên | Báo cáo số gói gửi/nhận, PDR ≥ 95%, RTT < 500 ms, RSSI/LQI. File log: `hardware_and_logs/log_T2_1hop.csv` |
 
-## 7. Yêu cầu và kế hoạch kiểm thử trong báo cáo
+PDR chính thức cần số gói **gửi** từ phía nút. Phần tóm tắt của `log_gateway.py` chỉ ước tính từ dải `seq` và giả định nút không bị reset giữa chừng.
 
-Các mục tiêu định lượng cần dùng khi hoàn thiện và nghiệm thu:
+## 9. Trạng thái và việc còn lại
 
-- Kiến trúc: 4 sensor + 1 Gateway theo tree; N1/N2 qua N3, N4 trực tiếp Gateway.
-- Theo báo cáo, mục tiêu đo nhiệt độ môi trường là dải 0–60 °C, sai số ±0.5 °C và độ phân giải 0.125 °C; cần đối chiếu với nhiệt kế chuẩn. Chốt lại tiêu chí cùng cảm biến cuối cùng vì phần cứng cảm biến đang được thay đổi.
-- Phần cứng/nền tảng trong báo cáo: ESP32-C6, Zigbee 2.4 GHz, node pin dùng cell 18650; BOM dự toán 1.272.000 VNĐ.
-- Chu kỳ lấy mẫu/gửi: 30 giây vận hành, 5 giây thử nghiệm, 120 giây đo năng lượng.
-- Phạm vi mục tiêu 20 m; PDR mục tiêu ≥95% cho 1-hop và ≥90% cho 2-hop.
-- Độ trễ mục tiêu ≤300 ms cho 1-hop và ≤500 ms cho 2-hop. Chỉ báo cáo độ trễ một chiều nếu có đồng bộ thời gian/điểm đo chung; nếu không, đo RTT bằng cùng đồng hồ.
-- Bài T6 yêu cầu phát hiện lỗi relay dưới 10 giây và đo thời gian phục hồi.
-- Gateway/Dashboard cần hiển thị theo node, lưu lịch sử, cảnh báo ngưỡng và xuất CSV/Excel.
+Cập nhật mục này theo tiến độ thực tế của nhóm.
 
-| Test | Nội dung cần có minh chứng |
-|---|---|
-| T1 | Đối chiếu nhiệt độ với nhiệt kế chuẩn; báo sai số và độ lặp lại theo cấu hình cảm biến cuối cùng |
-| T2 | Đo 1-hop N4/N3 → Gateway; số gói gửi/nhận, PDR, độ trễ/RTT và RSSI/LQI nếu thu được |
-| T3 | Chứng minh N1/N2 → N3 → Gateway; log ở source, relay và Gateway; kiểm tra forwarding/chống trùng |
-| T4 | So sánh tải 1, 2, 3, 4 node; PDR, trễ và packet trùng/mất |
-| T5 | Thử LOS, tường/cửa và vị trí trong/ngoài tủ kim loại; phân tích ảnh hưởng tới liên kết |
-| T6 | Tắt N3, ghi thời điểm Gateway cảnh báo N1/N2/N3 offline, bật lại và đo phục hồi |
-| T7 | Đo dòng active/TX/RX/sleep; so sánh chu kỳ 30 và 120 giây; ước lượng tuổi thọ pin |
-| T8 | Demo toàn hệ thống, cảnh báo ngưỡng, dashboard, lịch sử và export CSV/Excel |
+- [x] Gateway tạo mạng Zigbee kênh 25 và nhận gói qua cluster `0xFC01`.
+- [x] N3 gia nhập mạng và gửi gói về Gateway (1-hop).
+- [x] Dashboard: đọc UART, lưu SQLite/CSV, web hiển thị, cảnh báo OFFLINE.
+- [ ] N4 (End Device, 1-hop) chưa được dựng.
+- [ ] Kiểm tra N1/N2 đi 2-hop qua N3.
+- [ ] APP_ACK và đo RTT.
+- [ ] RSSI/LQI và số hop trong JSON.
+- [ ] Biểu đồ nhiệt độ và tính PDR trên dashboard.
+- [ ] Deep sleep và đo điện áp pin cho End Device.
+- [ ] Chuyển cảm biến sang DS18B20.
 
-Các phép đo T1–T8 chưa có dữ liệu minh chứng trong folder source hiện tại. Khi đo độ tin cậy, báo cáo tối thiểu 100 packet nguồn cho mỗi cấu hình theo kế hoạch trong báo cáo; lưu log thô cùng cấu hình, vị trí, vật cản và thời gian đo.
+Vấn đề đã biết: cảm biến DHT11 hay đọc lỗi (`TIMING`, `NO_RESPONSE`) khi dây lỏng hoặc thiếu điện trở kéo lên 4,7–10 kΩ giữa DATA và VCC. Chu kỳ gửi thực tế của N3 từng đo được khoảng 8 giây thay vì 5 giây khi cảm biến lỗi, cần kiểm tra lại trước khi đo T2.
 
-## 8. Những phần còn thiếu so với mục tiêu dự án
+## 10. Thành viên
 
-- **N2 và N4:** chưa có ESP-IDF project/firmware.
-- **Dashboard, lịch sử và CSV/Excel:** chưa có chương trình PC; hiện Gateway chỉ xuất JSON qua UART.
-- **Watchdog:** source Gateway mới cấu hình theo dõi N1/N3 với timeout 15 giây; cần kiểm tra thực tế và điều chỉnh để đạt mục tiêu T6 dưới 10 giây. Thêm N2/N4 vào danh sách node mong đợi khi firmware của chúng sẵn sàng. Với chu kỳ vận hành 30/120 giây, phải cấu hình timeout tương ứng, không giữ máy móc 15 giây.
-- **Bằng chứng hop:** `wsn_pkt_t` hiện chưa có trường `Hop_Count` hoặc `Via_Relay_ID` như test T3 yêu cầu. Gateway chỉ thấy `src_addr` của hop gửi trực tiếp tới nó; cần bổ sung trường protocol hoặc ghép log RX/forward tại N3 với log Gateway để chứng minh tuyến 2-hop.
-- **Telemetry/độ tin cậy:** chưa có ACK ứng dụng, PDR/RTT tổng hợp hay log RSSI/LQI đầu-cuối. Log TSN không thay thế ACK.
-- **Shared component:** `wsn_end_device` đã có source nhưng N1 hiện vẫn là firmware riêng và chưa gọi component; chưa có N2/N4 dùng thử component.
-- **Tài liệu sản phẩm:** cần bổ sung sơ đồ khối/topology thực tế, BOM cuối, hình lắp đặt và hướng dẫn triển khai.
+Điền tên nhóm và vai trò tại đây.
 
-Sensor driver trong code hiện có là phần có thể thay thế; chốt phần cứng cuối trước khi làm T1 và cập nhật mô tả/cấu hình tương ứng.

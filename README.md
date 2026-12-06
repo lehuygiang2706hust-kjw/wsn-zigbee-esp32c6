@@ -183,7 +183,7 @@ Cập nhật mục này theo tiến độ thực tế của nhóm.
 Vấn đề đã biết: cảm biến DHT11 hay đọc lỗi (`TIMING`, `NO_RESPONSE`) khi dây lỏng hoặc thiếu điện trở kéo lên 4,7–10 kΩ giữa DATA và VCC. Chu kỳ gửi thực tế của N3 từng đo được khoảng 8 giây thay vì 5 giây khi cảm biến lỗi, cần kiểm tra lại trước khi đo T2.
 
 ## 10. Thành viên
-|Lê Huy Giang|
-|Lê Nguyễn Ngọc Nhi|
-|Vũ Quang Minh|
+Lê Huy Giang.
+Lê Nguyễn Ngọc Nhi.
+Vũ Quang Minh.
 

@@ -1,24 +1,20 @@
 /*
- * N3 - Zigbee Router kiem cam bien (DHT11) - Phong thi nghiem chinh
- * Vai tro: Router (stack Zigbee tu chuyen tiep goi cua N1, N2 len GW),
- *          dong thoi do nhiet do cua chinh N3 va gui ve Coordinator (0x0000).
+ * N3 - Zigbee Router kiem cam bien (DHT11) + RELAY - Phong thi nghiem chinh
+ * Vai tro: Router; do nhiet do cua chinh N3 va gui ve Coordinator (0x0000);
+ *          [RELAY] nhan packet wsn_pkt_t tu N1 (ID 1) va N2 (ID 2) (N1/N2 gui unicast toi N3),
+ *          loai packet trung theo (node_id, seq), giu nguyen packet roi chuyen tiep len Gateway.
  *
- * Sua so voi ban cu:
- *  1) Doc DHT11 theo thoi gian that (esp_timer_get_time, don vi us), co thu lai.
- *  2) Xu ly DEVICE_REBOOT: neu da co mang thi dung lai mang, khong quet lai.
- *  3) Cua so permit-join cua N3 duoc mo lai dinh ky de N1, N2 join duoc ve sau.
- *  4) Them co canh bao nguong (WSN_FLAG_ALARM) cho N3 theo bang 3.7 (18-30 C).
- *  5) Xu ly tin hieu LEAVE, is_joined la volatile.
- *  6) Chan doan cam bien: phan biet khong phan hoi / DATA bi keo thap / sai thoi gian / sai checksum,
- *     tu dong bao "phat hien cam bien" va gui ma loi trong truong flags (bit 3-5).
- *
- * Luu y: chua bien dich/chay thu tren phan cung. Kiem tra ten ham theo ban ESP-Zigbee SDK dang dung.
+ * Chuc nang: doc DHT11 co chan doan loi (ma loi trong flags bit 3-5), canh bao nguong co hysteresis,
+ *            kiem tra mang hop le truoc khi gui, mo lai cua so permit-join de N1, N2 gia nhap qua N3.
+ * Chu ky gui chon bang WSN_PERIOD_S (5 s khi do thu, 30 hoac 120 s khi van hanh).
  */
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
+#include <inttypes.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
@@ -40,19 +36,37 @@ static const char *TAG = "NODE_N3_ROUTER";
 
 /* ---------------- Cau hinh ---------------- */
 #define DHT_GPIO_PIN            GPIO_NUM_4   // Kiem tra datasheet: GPIO4 la chan strapping tren ESP32-C6; doi chan neu boot loi
-#define SEND_INTERVAL_MS        5000         // 5 s khi do thu; doi theo chu ky van hanh o muc 1.3
+#define WSN_PERIOD_S            5            // 5 s khi do thu T2-T5; 30 hoac 120 khi van hanh/do nang luong
+#define SEND_INTERVAL_MS        (WSN_PERIOD_S * 1000)
 #define DHT_MIN_PERIOD_MS       1100         // DHT11: toi thieu ~1 s giua hai lan doc
 #define DHT_MAX_TRIES           3
 
 #define WSN_N3_TEMP_LOW_C       18.0f        // Nguong canh bao N3 (bang 3.7)
 #define WSN_N3_TEMP_HIGH_C      30.0f
 
+#define WSN_ALARM_HYST_C        1.0f         // Hysteresis canh bao: DHT11 co phan giai 1 C
 #define PERMIT_JOIN_KEEP_OPEN   1            // 1: N3 luon mo lai cua so join; dat 0 sau khi N1, N2 da vao mang
 #define PERMIT_JOIN_PERIOD_S    180
 #define PERMIT_JOIN_REOPEN_MS   150000
 
+/* [RELAY] Cau hinh relay */
+#define RELAY_CHILD_ID_N1       1            // Chi nhan packet co node_id 1 hoac 2 (doi sang macro trong wsn_protocol.h neu co)
+#define RELAY_CHILD_ID_N2       2
+#define RELAY_QUEUE_LEN         8            // So packet toi da cho chuyen tiep; day thi bo packet moi va ghi log
+#define DEDUP_DEPTH             16           // So (seq) nho cho moi node nguon
+#define DEDUP_WINDOW_MS         60000        // Chi coi la trung neu cung seq da thay trong 60 s gan day (cho phep node reset seq ve 0)
+
 static volatile bool is_joined = false;
 static uint16_t packet_seq = 0;
+
+/* Mang hop le: Router khong the co dia chi 0x0000 (Coordinator) hay 0xFFFF; PAN ID phai hop le.
+ * Goi trong ngu canh stack (signal handler) hoac trong esp_zb_lock. */
+static bool network_is_valid(void)
+{
+    uint16_t sa = esp_zb_get_short_address();
+    uint16_t pan = esp_zb_get_pan_id();
+    return (sa != 0xFFFF && sa != 0xFFFE && sa != WSN_COORDINATOR_SHORT_ADDR && pan != 0xFFFF);
+}
 
 /* ---------------- DHT11 ---------------- */
 /* Gia tri trung voi ma loi gui trong flags (bit 3-5) va voi wsn_protocol.h */
@@ -63,6 +77,7 @@ typedef enum {
     DHT_ERR_TIMING      = 3,   // Co phan hoi nhung mat dong bo giua chung: day dai, nhieu, loi thoi gian
     DHT_ERR_CHECKSUM    = 4,   // Du 40 bit nhung sai checksum: nhieu hoac nguon yeu
 } dht_status_t;
+
 static bool sensor_detected = false;       // true neu doc duoc it nhat 1 lan gan day
 static uint8_t consecutive_fail = 0;
 #define SENSOR_LOST_AFTER_FAILS  3
@@ -148,7 +163,7 @@ static void log_sensor_error(dht_status_t st)
 {
     switch (st) {
     case DHT_ERR_NO_RESPONSE:
-ESP_LOGE(TAG, "DHT11 KHONG PHAN HOI: kiem tra nguon 3.3V/GND, day DATA dung chan GPIO %d, dut day, hoac cam bien hong", DHT_GPIO_PIN);
+        ESP_LOGE(TAG, "DHT11 KHONG PHAN HOI: kiem tra nguon 3.3V/GND, day DATA dung chan GPIO %d, dut day, hoac cam bien hong", DHT_GPIO_PIN);
         break;
     case DHT_ERR_BUS_LOW:
         ESP_LOGE(TAG, "DATA bi keo xuong 0 truoc khi doc: nghi chap DATA-GND hoac module hong");
@@ -197,6 +212,143 @@ static void sensor_boot_probe(void)
     }
 }
 
+/* ---------------- [RELAY] Gui packet len Gateway (dung chung cho telemetry N3 va chuyen tiep) ---------------- */
+/* Tu lay esp_zb_lock nen goi duoc tu moi task (khong goi trong callback cua stack). Tra ve TSN. */
+static uint8_t send_pkt_to_gw(const wsn_pkt_t *pkt)
+{
+    esp_zb_zcl_custom_cluster_cmd_req_t req = {
+        .zcl_basic_cmd = {
+            .dst_addr_u.addr_short = WSN_COORDINATOR_SHORT_ADDR,
+            .dst_endpoint = WSN_ENDPOINT_ID,
+            .src_endpoint = WSN_ENDPOINT_ID,
+        },
+        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .profile_id = ESP_ZB_AF_HA_PROFILE_ID,
+        .cluster_id = WSN_CUSTOM_CLUSTER_ID,
+        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
+        .custom_cmd_id = 0x00,
+        .data = {
+            .type = ESP_ZB_ZCL_ATTR_TYPE_SET,
+            .size = sizeof(wsn_pkt_t),
+            .value = (void *)pkt,
+        },
+    };
+
+    esp_zb_lock_acquire(portMAX_DELAY);
+    uint8_t tsn = esp_zb_zcl_custom_cluster_cmd_req(&req);   // tra ve TSN, khong phai ma trang thai gui
+    esp_zb_lock_release();
+    return tsn;
+}
+
+/* ---------------- [RELAY] Nhan packet N1/N2, loai trung, chuyen tiep ---------------- */
+typedef struct {
+    wsn_pkt_t pkt;          // packet goc, giu nguyen node_id, seq, ts, nhiet do, flags
+    uint16_t  src_short;    // dia chi Zigbee cua nut gui truc tiep toi N3 (chi de log)
+} relay_item_t;
+
+typedef struct {
+    uint16_t seq[DEDUP_DEPTH];
+    int64_t  t_us[DEDUP_DEPTH];   // 0 = o trong
+    uint8_t  head;
+} dedup_t;
+
+static QueueHandle_t relay_queue;
+static dedup_t dedup_n1, dedup_n2;
+static uint32_t relay_rx_cnt, relay_fwd_cnt, relay_dup_cnt, relay_rej_cnt, relay_drop_cnt;
+
+/* Chi duoc goi trong ngu canh callback cua stack (mot task duy nhat) nen khong can mutex. */
+static bool dedup_is_duplicate(uint8_t node_id, uint16_t seq)
+{
+    dedup_t *d = (node_id == RELAY_CHILD_ID_N1) ? &dedup_n1 : &dedup_n2;
+    int64_t now = esp_timer_get_time();
+    for (int i = 0; i < DEDUP_DEPTH; i++) {
+        if (d->t_us[i] != 0 && d->seq[i] == seq && (now - d->t_us[i]) < (int64_t)DEDUP_WINDOW_MS * 1000) {
+            return true;
+        }
+    }
+    d->seq[d->head] = seq;
+    d->t_us[d->head] = now;
+    d->head = (d->head + 1) % DEDUP_DEPTH;
+    return false;
+}
+
+/* Callback khi N3 nhan custom-cluster command (N1/N2 gui toi N3). Chi kiem tra nhanh va dua vao hang doi. */
+static esp_err_t relay_rx_handler(const esp_zb_zcl_custom_cluster_command_message_t *msg)
+{
+    if (msg == NULL || msg->info.status != ESP_ZB_ZCL_STATUS_SUCCESS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (msg->info.dst_endpoint != WSN_ENDPOINT_ID || msg->info.cluster != WSN_CUSTOM_CLUSTER_ID) {
+        return ESP_OK;      // khong phai cluster cua WSN
+    }
+    /* LUU Y: cach lay payload phai giong handler cua Gateway (gateway main.c dong 64). */
+    if (msg->data.value == NULL || msg->data.size < sizeof(wsn_pkt_t)) {
+        relay_rej_cnt++;
+        ESP_LOGW(TAG, "REJECT | payload sai kich thuoc (%u byte, can %u)", (unsigned)msg->data.size, (unsigned)sizeof(wsn_pkt_t));
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    relay_item_t item;
+    memcpy(&item.pkt, msg->data.value, sizeof(wsn_pkt_t));
+    item.src_short = msg->info.src_address.u.short_addr;
+
+    uint8_t id = item.pkt.node_id;
+    if (id != RELAY_CHILD_ID_N1 && id != RELAY_CHILD_ID_N2) {
+        relay_rej_cnt++;
+        ESP_LOGW(TAG, "REJECT | node_id=%u khong phai N1/N2 (src_short=0x%04hx)", id, item.src_short);
+        return ESP_OK;
+    }
+
+    relay_rx_cnt++;
+    ESP_LOGI(TAG, "RX N%u | seq=%u, src_short=0x%04hx, temp_x100=%d, flags=0x%02X",
+             id, item.pkt.seq, item.src_short, item.pkt.temp_c_x100, item.pkt.flags);
+
+    if (dedup_is_duplicate(id, item.pkt.seq)) {
+        relay_dup_cnt++;
+        ESP_LOGW(TAG, "DUP N%u | seq=%u da chuyen tiep, bo qua", id, item.pkt.seq);
+        return ESP_OK;
+    }
+
+    if (xQueueSend(relay_queue, &item, 0) != pdTRUE) {
+        relay_drop_cnt++;
+        ESP_LOGE(TAG, "DROP N%u | seq=%u, hang doi chuyen tiep day", id, item.pkt.seq);
+    }
+    return ESP_OK;
+}
+
+/* Task chuyen tiep: lay packet tu hang doi va gui nguyen ban toi Gateway (0x0000). */
+static void relay_forward_task(void *pvParameters)
+{
+    relay_item_t item;
+    while (1) {
+        if (xQueueReceive(relay_queue, &item, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (!is_joined) {
+            relay_drop_cnt++;
+            ESP_LOGW(TAG, "DROP N%u | seq=%u, N3 chua o trong mang", item.pkt.node_id, item.pkt.seq);
+            continue;
+        }
+        uint8_t tsn = send_pkt_to_gw(&item.pkt);
+        relay_fwd_cnt++;
+        ESP_LOGI(TAG, "FORWARD GW | node=N%u, seq=%u, tsn=%u (rx=%" PRIu32 " fwd=%" PRIu32 " dup=%" PRIu32
+                 " rej=%" PRIu32 " drop=%" PRIu32 ")",
+                 item.pkt.node_id, item.pkt.seq, tsn,
+                 relay_rx_cnt, relay_fwd_cnt, relay_dup_cnt, relay_rej_cnt, relay_drop_cnt);
+    }
+}
+
+/* Cau noi giua stack Zigbee va ung dung: stack goi ham nay khi co lenh custom cluster toi N3. */
+static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const void *message)
+{
+    switch (callback_id) {
+    case ESP_ZB_CORE_CMD_CUSTOM_CLUSTER_REQ_CB_ID:
+        return relay_rx_handler((const esp_zb_zcl_custom_cluster_command_message_t *)message);
+    default:
+        return ESP_OK;
+    }
+}
+
 /* ---------------- Zigbee ---------------- */
 static void bdb_start_top_level_commissioning_cb(uint8_t mode_mask)
 {
@@ -230,12 +382,18 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         if (err_status == ESP_OK) {
             if (esp_zb_bdb_is_factory_new()) {
                 ESP_LOGI(TAG, "Thiet bi moi, tim mang Zigbee tren kenh %d...", WSN_ZIGBEE_CHANNEL);
-esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
-            } else {
+                esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
+            } else if (network_is_valid()) {
                 is_joined = true;
                 ESP_LOGI(TAG, "Khoi dong lai, da co mang. PAN ID: 0x%04hx, Short Addr: 0x%04hx",
                          esp_zb_get_pan_id(), esp_zb_get_short_address());
                 open_join_window_cb(0);
+            } else {
+                /* Du lieu mang trong NVS khong hop le (vi du short addr = 0x0000 cua Coordinator cu) */
+                is_joined = false;
+                ESP_LOGE(TAG, "Du lieu mang luu khong hop le (short=0x%04hx, PAN=0x%04hx): xoa va quet lai",
+                         esp_zb_get_short_address(), esp_zb_get_pan_id());
+                esp_zb_factory_reset();
             }
         } else {
             esp_zb_scheduler_alarm((esp_zb_callback_t)bdb_start_top_level_commissioning_cb,
@@ -269,17 +427,29 @@ esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
     }
 }
 
-/* ---------------- Gui du lieu ---------------- */
+/* ---------------- Gui du lieu cua chinh N3 ---------------- */
 static void send_telemetry_task(void *pvParameters)
 {
+    bool alarm_active = false;     // trang thai canh bao co hysteresis
+
     dht_gpio_init(DHT_GPIO_PIN);
-    vTaskDelay(pdMS_TO_TICKS(2000));    // DHT11 on dinh sau khi cap nguon
+    vTaskDelay(pdMS_TO_TICKS(6000));    // DHT11 on dinh + cho stack Zigbee khoi phuc mang xong (doc som de bi gian doan)
     sensor_boot_probe();
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(SEND_INTERVAL_MS));
 
         if (!is_joined) {
+            continue;
+        }
+
+        /* Chi gui khi mang thuc su hop le (khong chi dua vao is_joined) */
+        esp_zb_lock_acquire(portMAX_DELAY);
+        bool net_ok = network_is_valid();
+        uint16_t my_short = esp_zb_get_short_address();
+        esp_zb_lock_release();
+        if (!net_ok) {
+            ESP_LOGW(TAG, "Short addr 0x%04hx khong hop le, bo qua chu ky nay", my_short);
             continue;
         }
 
@@ -298,38 +468,32 @@ static void send_telemetry_task(void *pvParameters)
             log_sensor_error(st);
             pkt.temp_c_x100 = 0;   // GW/dashboard KHONG duoc coi 0 la nhiet do that khi co WSN_FLAG_SENSOR_ERR
             pkt.flags = WSN_FLAG_SENSOR_ERR | ((uint8_t)st << WSN_SENSOR_ERR_SHIFT);
+            /* Giu trang thai canh bao truoc do; khi co SENSOR_ERR, GW coi nhiet do/canh bao la khong xac dinh */
+            if (alarm_active) {
+                pkt.flags |= WSN_FLAG_ALARM;
+            }
         } else {
             pkt.temp_c_x100 = (int16_t)(temp_c * 100.0f);
             pkt.flags = 0x00;
-            if (temp_c < WSN_N3_TEMP_LOW_C || temp_c > WSN_N3_TEMP_HIGH_C) {
+            /* Canh bao co hysteresis: bat khi vuot nguong, chi tat khi vao lai vung an toan tru HYST */
+            if (!alarm_active) {
+                if (temp_c < WSN_N3_TEMP_LOW_C || temp_c > WSN_N3_TEMP_HIGH_C) {
+                    alarm_active = true;
+                }
+            } else if (temp_c >= WSN_N3_TEMP_LOW_C + WSN_ALARM_HYST_C &&
+                       temp_c <= WSN_N3_TEMP_HIGH_C - WSN_ALARM_HYST_C) {
+                alarm_active = false;
+            }
+            if (alarm_active) {
                 pkt.flags |= WSN_FLAG_ALARM;
             }
         }
 
-        esp_zb_zcl_custom_cluster_cmd_req_t req = {
-            .zcl_basic_cmd = {
-                .dst_addr_u.addr_short = WSN_COORDINATOR_SHORT_ADDR,
-                .dst_endpoint = WSN_ENDPOINT_ID,
-.src_endpoint = WSN_ENDPOINT_ID,
-            },
-            .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
-            .profile_id = ESP_ZB_AF_HA_PROFILE_ID,
-            .cluster_id = WSN_CUSTOM_CLUSTER_ID,
-            .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV,
-            .custom_cmd_id = 0x00,
-            .data = {
-                .type = ESP_ZB_ZCL_ATTR_TYPE_SET,
-                .size = sizeof(wsn_pkt_t),
-                .value = &pkt,
-            },
-        };
+        uint8_t tsn = send_pkt_to_gw(&pkt);
 
-        esp_zb_lock_acquire(portMAX_DELAY);
-        esp_zb_zcl_custom_cluster_cmd_req(&req);
-        esp_zb_lock_release();
-
-        ESP_LOGI(TAG, "Da gui N3 -> GW | seq=%u, temp=%.1f C, hum=%.1f%%, flags=0x%02X",
-                 pkt.seq, temp_c, hum, pkt.flags);
+        /* Xac nhan GW da nhan that su dua tren seq nhan duoc o GW (PDR), khong dua tren dong log nay */
+        ESP_LOGI(TAG, "Dua vao hang doi gui N3 -> GW | seq=%u, tsn=%u, short=0x%04hx, temp=%.1f C, hum=%.1f%%, flags=0x%02X",
+                 pkt.seq, tsn, my_short, temp_c, hum, pkt.flags);
     }
 }
 
@@ -348,8 +512,12 @@ static void esp_zb_task(void *pvParameters)
     esp_zb_attribute_list_t *basic_cluster = esp_zb_basic_cluster_create(NULL);
     esp_zb_cluster_list_add_basic_cluster(cluster_list, basic_cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
 
-    esp_zb_attribute_list_t *custom_cluster = esp_zb_zcl_attr_list_create(WSN_CUSTOM_CLUSTER_ID);
-    esp_zb_cluster_list_add_custom_cluster(cluster_list, custom_cluster, ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
+    /* CLIENT: de N3 gui telemetry va packet chuyen tiep toi GW.
+     * [RELAY] SERVER: de N3 nhan lenh custom cluster tu N1/N2 (neu khong co server role, stack bo qua goi toi N3). */
+    esp_zb_attribute_list_t *custom_cluster_client = esp_zb_zcl_attr_list_create(WSN_CUSTOM_CLUSTER_ID);
+    esp_zb_cluster_list_add_custom_cluster(cluster_list, custom_cluster_client, ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
+    esp_zb_attribute_list_t *custom_cluster_server = esp_zb_zcl_attr_list_create(WSN_CUSTOM_CLUSTER_ID);
+    esp_zb_cluster_list_add_custom_cluster(cluster_list, custom_cluster_server, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
 
     esp_zb_ep_list_t *ep_list = esp_zb_ep_list_create();
     esp_zb_endpoint_config_t ep_cfg = {
@@ -361,6 +529,7 @@ static void esp_zb_task(void *pvParameters)
     esp_zb_ep_list_add_ep(ep_list, cluster_list, ep_cfg);
 
     esp_zb_device_register(ep_list);
+    esp_zb_core_action_handler_register(zb_action_handler);   // [RELAY] dang ky callback nhan custom-cluster request
     esp_zb_set_primary_network_channel_set(1 << WSN_ZIGBEE_CHANNEL);
 
     ESP_ERROR_CHECK(esp_zb_start(false));
@@ -369,6 +538,7 @@ static void esp_zb_task(void *pvParameters)
 
 void app_main(void)
 {
+    ESP_LOGI(TAG, "N3_BUILD_CHECK_1333");
     esp_zb_platform_config_t config = {
         .radio_config = {
             .radio_mode = ZB_RADIO_MODE_NATIVE,
@@ -380,6 +550,14 @@ void app_main(void)
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_zb_platform_config(&config));
 
+    /* [RELAY] Hang doi phai co truoc khi stack chay, vi callback co the chay ngay khi N1/N2 gui */
+    relay_queue = xQueueCreate(RELAY_QUEUE_LEN, sizeof(relay_item_t));
+    if (relay_queue == NULL) {
+        ESP_LOGE(TAG, "Khong tao duoc hang doi relay");
+        abort();
+    }
+
     xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 5, NULL);
     xTaskCreate(send_telemetry_task, "Telemetry_N3", 4096, NULL, 4, NULL);
+    xTaskCreate(relay_forward_task, "Relay_fwd_N3", 4096, NULL, 4, NULL);   // [RELAY]
 }
